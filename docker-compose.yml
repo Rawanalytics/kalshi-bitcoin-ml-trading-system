@@ -1,0 +1,61 @@
+# Compose file for the v12 engine. The same image runs locally and on a small VPS.
+#
+# Quick start:
+#   docker compose up -d        # start engine in background
+#   docker compose logs -f      # tail logs
+#   docker compose down         # stop
+#
+# State persistence: ./data is bind-mounted into the container at /app/data
+# so paper_trade.sqlite, the candle parquets, and the v12_model.pkl all
+# persist across restarts.
+#
+# Auto-restart: `restart: always` brings the container back up on host reboot
+# or container crash. The engine's own outer reconnect loop handles WS drops
+# inside the container.
+
+services:
+  v12-engine:
+    build: .
+    image: v12-engine:latest
+    container_name: v12-engine
+    restart: always
+
+    # Override the Dockerfile CMD: run the US and EU sessions. The evaluation
+    # script reports each session on its own.
+    command:
+      - python
+      - -m
+      - scripts.run_paper_trade
+      - --strategy
+      - v12_model
+      - --no-shadow
+      - --sessions
+      - us,eu
+      - --bankroll-usd
+      - "100"
+
+    # Bind-mount the data dir so state survives container rebuilds.
+    # The production and the demo Kalshi private keys are mounted read-only at
+    # the paths that KALSHI_PRIVATE_KEY_PATH and KALSHI_DEMO_PRIVATE_KEY_PATH
+    # in .env point to. The demo key is used by scripts/l3_live_executor_demo.py.
+    volumes:
+      - ./data:/app/data
+      - ./kalshi_private_key.pem:/app/kalshi_private_key.pem:ro
+      - ./kalshi_demo_private_key.pem:/app/kalshi_demo_private_key.pem:ro
+
+    # Pull Kalshi API key + any other secrets from .env (NOT in the image).
+    env_file:
+      - .env
+
+    # Log rotation so disk doesn't fill up. Defaults are essentially unbounded.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+    # Optional: pin CPU and memory on a small VPS. With 2GB of RAM the engine
+    # and the bar preload use about 400MB at peak. These limits are generous
+    # but keep a leak from taking down the host.
+    # mem_limit: 1g
+    # cpus: "1.5"
