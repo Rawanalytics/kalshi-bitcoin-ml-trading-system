@@ -14,7 +14,7 @@ A second goal was to practice the methods of López de Prado's *Advances in Fina
 
 ## The system
 
-The system covers every step from the data to the order. Two copies of the engine ran 24 hours a day on cloud servers, one on paper and one with real money. The first market data was collected on 2026-04-02 and the shutdown was on 2026-07-02.
+The system covers every step from the data to the order. Two copies of the engine ran 24 hours a day on cloud servers, one on paper and one with real money. The first market data was collected on 2026-04-02 and the shutdown was on 2026-07-02. The paper engine made 10,525 fills. The real-money engine made 740 fills in two periods in June 2026.
 
 1. Two WebSocket feeds bring in the data: every BTC-USD trade from Coinbase, and the order book from Kalshi.
 2. The trades are stored and built into dollar bars. The features are computed from the bars and from the state of the market.
@@ -68,13 +68,13 @@ The circuit breakers are caps per order and per market, halts on the realized lo
 
 ## The simulator audit
 
-Live P&L disagreed with paper P&L. I first read it as variance. The audit (`scripts/harness.py acceptance`) takes each recorded fill, simulated or real, looks up the real quote on the same market at the same minute, and compares the two prices directly. The real fills are 567 fills in 31 markets. 402 of them are purchases below 1 cent, which any cost model matches easily. So the real test is on the other 165 fills, at 1 to 84 cents.
+Live P&L disagreed with paper P&L. I first read it as variance. The audit (`scripts/harness.py acceptance`) takes each recorded fill, simulated or real, looks up the real quote on the same market at the same minute, and compares the two prices directly. Of the 740 real fills, 567 fills in 31 markets have a recorded quote at the minute of the fill, so the audit can use them. 402 of them are purchases below 1 cent, which any cost model matches easily. So the real test is on the other 165 fills, at 1 to 84 cents.
 
 The simulator filled orders against its own copy of the order book, and its fills came out too cheap. Priced at the exchange's recorded quote of the same minute plus a margin of 1 cent, a paper fill cost 3.70 cents per contract more than the simulator had recorded. My real fills at 1 cent or more cost 1.55 cents more by the same measure. So the paper fills were about 2 to 3 cents per contract too good.
 
 That is the size of the whole profit on paper. At its own prices the paper book made +2.13 cents per contract after fees, with a 95% interval of -0.2 to +4.4. At real quotes it makes -1.41 cents at base pricing, which uses the quote at the close of the fill's minute, and -8.17 cents at conservative pricing, which uses the worse quote of that minute. So the paper results could not be trusted.
 
-The corrected transaction cost model charges the real quoted ask, the fees and a margin of 1 cent. On average it is close to real execution prices: its average error is +1.16 cents against all 567 real fills, and +1.55 cents against the 165 real fills at 1 cent or more. A positive error means that the model charges more than the fill really cost. It is not exact fill by fill. 112 of the 165 fills (68%) are within 2 cents, and the model was cheaper than the real fill in 53 of them.
+The corrected transaction cost model charges the real quoted ask, the fees and a margin of 1 cent. On average it is close to real execution prices: its average error is +1.16 cents against all 567 of these fills, and +1.55 cents against the 165 real fills at 1 cent or more. A positive error means that the model charges more than the fill really cost. It is not exact fill by fill. 112 of the 165 fills (68%) are within 2 cents, and the model was cheaper than the real fill in 53 of them.
 
 ## The walk-forward evaluation
 
