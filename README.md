@@ -58,13 +58,13 @@ The 8 order book features were missing values in training and were not computed 
 
 The model is a LightGBM binary classifier that estimates the probability that NO wins. The label is whether NO won at settlement. The triple-barrier method is used in the backtests as the exit rule, not as the label. Model selection used purged k-fold cross-validation with 5 folds and an embargo of 60 minutes. In development the model's AUC was about 0.70.
 
-The probabilities are calibrated after the fit with Platt scaling, a sigmoid, on held-out predictions. In live running a prediction logger was always on, so calibration could be checked on new data with the Brier score, the expected calibration error and reliability tables (`scripts/drift_check_forward.py`). The model has a known bias: at the first evaluation of a market it predicts NO too often. The numbers are in [`docs/walk_forward_evaluation.md`](docs/walk_forward_evaluation.md).
+The probabilities are calibrated after the fit with Platt scaling, a sigmoid. The calibrator was fitted on the model's predictions for its own training data, so it is fitted in sample (`scripts/fit_v12_calibrator.py` gives the reasons). From 2026-06-18 a prediction logger was on, so calibration could be checked on new data with the Brier score, the expected calibration error and reliability tables (`scripts/drift_check_forward.py`). The model has a known bias: at the first evaluation of a market it predicts NO too often. The numbers are in [`docs/walk_forward_evaluation.md`](docs/walk_forward_evaluation.md).
 
 ## Execution and risk controls
 
 The live executor uses version 2 of Kalshi's order API. Orders are good-till-cancelled limit orders, with an expiry as a backstop. A reconciliation loop compares the system's positions with the exchange's, and it halts trading automatically if they diverge.
 
-The circuit breakers are caps per order and per market, halts on the realized loss of the day and of the week, a cap on gross exposure, and a manual kill switch. In the live configuration the limits were set as percentages of the live balance. The defaults in the code are fixed dollar amounts. Bet sizing is fractional Kelly under the cap per market.
+The circuit breakers are caps per order and per market, halts on the realized loss of the day and of the week, a cap on gross exposure, and a manual kill switch. The loss limits are percentages of a balance. Until a fix on 2026-06-17 that balance was an old default, so the daily loss limit was about five times too loose. From 2026-06-20 the limits were computed from the live balance (`src/risk/circuit_breaker.py`). Bet sizing is fractional Kelly under the cap per market.
 
 ## The simulator audit
 

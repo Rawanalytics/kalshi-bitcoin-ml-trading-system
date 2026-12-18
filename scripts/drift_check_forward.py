@@ -4,7 +4,7 @@
 Question: has v12's skill rotted since training (~May data)?
 Data: data/A_v12_predictions_final.sqlite (shadow_signals, 1 first-eval pred/market,
       logger writes BEFORE the gate -> complete dataset)
-    + data/A_paper_trade_final.sqlite (settlements, real outcomes).
+    + data/A_paper_trade_final.sqlite (settlements, the recorded outcomes).
 
 Reference points:
   - May in-sample reconstruction, earliest-eval/market: AUC ~0.78

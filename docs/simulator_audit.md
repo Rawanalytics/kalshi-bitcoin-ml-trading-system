@@ -81,8 +81,10 @@ On 2026-07-02 I replaced the simulator with a replay harness (`scripts/harness.p
 - **Base pricing** uses the quote at the close of the minute. **Conservative pricing** uses the worse of the quotes at the open and at the close of the minute.
 - A haircut of 1 cent is added to every fill as a margin for slippage.
 - The taker fee is charged: `0.07 * P * (1 - P)` dollars per contract, rounded up to the cent, where P is the price in dollars. On my real fills the fee was not rounded to the cent, so the harness charges slightly more than Kalshi did.
-- The trade is held to settlement and graded on the real outcome.
+- The trade is held to settlement and graded on the recorded outcome.
 - A minute with an empty book gives no fill. For this the harness takes the worse bid and the worse ask of the minute's open and close. The book counts as empty when that YES bid is 1 cent or less and that YES ask is 99 cents or more.
+
+The recorded outcome is not the exchange's result, which the engine did not read. It recorded YES as the winner when the last traded price that it had for the market was 50 cents or more. On 2026-12-18 I compared the 2,481 recorded outcomes with the results that Kalshi publishes (`scripts/check_recorded_outcomes.py`): 2,460 agree and 21 do not. The 21 markets hold 57 of the 10,525 paper fills and none of the real fills. None of the 21 is in the forward check, and one is among the 684 test markets of the walk-forward test. The numbers in this document use the recorded outcomes.
 
 Before using the harness I tested it against reality. It replays recorded fills and compares its own price with the recorded price (`python3 scripts/harness.py acceptance`). The error below is the harness price minus the recorded price. A positive error means that the harness charges more than the fill cost.
 
@@ -90,7 +92,7 @@ Before using the harness I tested it against reality. It replays recorded fills 
 
 Engine B made 605 real buy fills in its first live period, in 32 markets. 567 of them, in 31 markets, have a quote candle at the time of the fill. The 135 fills of the second period have no candles, so they cannot be used.
 
-The 567 fills are of two kinds. 402 are purchases below 1 cent, made in the last two minutes of four markets. The fills table stores whole cents, so they are recorded at 0 cents, and at base pricing the harness prices every one of them at 1 cent. They say little about the cost model. The other 165 fills are at 1 to 84 cents, and they are the real test.
+The 567 fills are of two kinds. 402 are purchases below 1 cent, made in the last two minutes of four markets. Most of them come from one fault on 2026-06-12, when the strategy repeated the same order on every update of the order book. The fix is described in `src/strategies/v12_model.py`. The fills table stores whole cents, so they are recorded at 0 cents, and at base pricing the harness prices every one of them at 1 cent. They say little about the cost model. The other 165 fills are at 1 to 84 cents, and they are the real test.
 
 | Fills | Number | Average error | Median error | Within 1 cent | Within 2 cents | Harness cheaper than the real fill |
 |---|---|---|---|---|---|---|

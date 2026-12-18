@@ -3,7 +3,7 @@
 
 Prices a stream of signals at real Kalshi quotes, the bid and ask of the
 per-minute candles. It charges taker fees and a haircut and grades the trades
-on the real settlements. It does not simulate fills.
+on the recorded settlements. It does not simulate fills.
 
 Acceptance mode replays recorded fills and compares the harness price with
 (a) the paper fill prices of engine A, which measures the bias of the simulator

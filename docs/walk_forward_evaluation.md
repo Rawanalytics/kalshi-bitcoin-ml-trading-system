@@ -19,9 +19,11 @@ After the simulator audit, one configuration still looked positive at estimated 
 
 ### Data
 
-The paper engine logged one prediction for every market, at the market's first evaluation and before any trading filter. So the log is complete and not selected by the strategy. I joined it to the real settlements. Of 910 logged markets, 582 have a settlement, from 2026-06-18 to 2026-06-28. The model was trained on data from about May, so all 582 markets are after training.
+The paper engine logged one prediction for every market, at the market's first evaluation and before any trading filter. So the log itself is not selected by the strategy. The outcomes are selected: the engine recorded an outcome only for markets in which it had a fill. Of 910 logged markets, 582 have a recorded outcome, from 2026-06-18 to 2026-06-28. So this check covers the markets that the paper engine traded. The model was trained on data from about May, so all 582 markets are after training.
 
-The check has no fill simulator. The prices are the real logged quotes and the outcomes are the real settlements. A NO trade is charged the real ask, which is 100 minus the YES bid, plus the taker fee.
+The check has no fill simulator. The prices are the real logged quotes. A NO trade is charged the real ask, which is 100 minus the YES bid, plus the taker fee.
+
+The engine did not read the exchange's result. It recorded YES as the winner when the last traded price that it had for the market was 50 cents or more. On 2026-12-18 I compared the 2,481 recorded outcomes with the results that Kalshi publishes (`scripts/check_recorded_outcomes.py`): 2,460 agree and 21 do not. In all 21 the engine's price file for the market ends before the close. None of the 21 is in the forward check, and one is among the 684 test markets of the walk-forward test. The numbers in this document use the recorded outcomes.
 
 ### The model against the market price
 
@@ -87,7 +89,7 @@ The script prints the pass rule at the end of its output. It prices the trades a
 
 The script is `scripts/gate_experiment.py`.
 
-- **Rows.** One row per market and minute with an executable quote: 20,096 rows in 1,369 markets, on 22 days from 2026-05-21 to 2026-06-14.
+- **Rows.** One row per market and minute with an executable quote: 20,096 rows in 1,369 markets, on 22 days from 2026-05-21 to 2026-06-14. Only markets with a recorded outcome are in the data set, so these are markets in which an engine had a fill.
 - **Features.** 30 features. The bar features come from the deployed model's own pipeline: dollar bars built from the ticks, then returns, volatility, z-scores, a volume ratio, the time of day and regime features. The others describe the market: the move since the open, moneyness, the minutes to the close, the mid price, the spread, the market's implied probability and two features of the settlement history.
 - **Label.** Whether NO won.
 - **Folds.** The first 7 days are used for training only. After that a fold starts every third day that has markets, which gives 5 folds. For each fold a new LightGBM model is fit on all rows of markets that closed more than 1 hour before the fold starts, and it predicts the next 3 days.
