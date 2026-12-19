@@ -2,8 +2,8 @@
 """Evaluate the LIVE model's OWN fills (Droplet B): per-market breakdown + summary
 (markets traded, fills, win-rate, net $ P&L, per-contract edge).
 
-This reads only the engine's fills table, so trades I placed by hand on Kalshi
-are not included. To drop a market anyway, add its ticker to EXCLUDE below.
+This reads only the engine's fills table. To drop a market from the evaluation,
+add its ticker to EXCLUDE below.
 
 NET per market = payoff - cost - fees, in real dollars. Run on B:
   python3 scripts/eval_live_model.py [db_path]
@@ -74,6 +74,6 @@ if nset:
     if tctr:
         line += f"  |  per-contract: {100 * tot / tctr:+.2f}c"
     print(line)
-print("\nReads ONLY the engine's own fills - manual Kalshi trades are not here.")
+print("\nReads ONLY the engine's own fills.")
 print("Tiny sample so far -> treat as noise, not verdict. To drop a market, add its")
 print("ticker to EXCLUDE at the top and re-run.")

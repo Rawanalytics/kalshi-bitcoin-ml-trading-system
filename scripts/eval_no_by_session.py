@@ -15,8 +15,7 @@ Two numbers, two questions:
                 SAME way as scripts/eval_no_by_hour.py, so the OVERALL line here
                 matches the decay-watch number.
 
-Reads ONLY the engine's own fills -> manual Kalshi trades are excluded by
-construction. Run on A or B:
+Reads ONLY the engine's own fills. Run on A or B:
     python3 scripts/eval_no_by_session.py [db_path]
 """
 import sqlite3
@@ -170,7 +169,7 @@ if SINCE:
     print("CONFIRMATION: US stays CI>0 here while overall/Asia/EU don't -> real. Few markets = wait.")
 
 print()
-print("Reads ONLY engine fills (manual trades excluded). On A these are paper $.")
+print("Reads ONLY engine fills. On A these are paper $.")
 print("Sessions partition the day cleanly; a market is bucketed by its first-fill UTC hour.")
 print("Run the persistence section on A (B is far too sparse). The hour-level split-half test")
 print("(eval_no_by_hour.py) said hours are noise; this asks the same question at session grain.")
