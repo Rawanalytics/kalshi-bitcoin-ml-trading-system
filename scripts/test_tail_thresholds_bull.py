@@ -1,16 +1,14 @@
 """Bull-side mirror of test_tail_thresholds.py - null check on YES-side.
 
-A friend's working model trades both yes and no. The bear-flow null result
-(flow_z < -threshold -> bet NO -> HTS shows zero gross edge) only covers half
-the strategy space. The bull side had not been tested at all.
+The bear-flow null result (flow_z < -threshold -> bet NO -> HTS shows zero
+gross edge) only covers half the strategy space. The bull side had not been
+tested at all.
 
 If bull-flow shows DIFFERENT behavior from bear-flow:
     - asymmetry is itself information (different participant mix on yes vs no)
     - the mispricing-framework pivot needs to handle each side separately
 If bull-flow shows IDENTICAL null behavior:
     - the directional-flow signal class IS dead under HTS execution regardless of side
-    - confirms that my friend's edge must come from the mispricing framework / TB
-      execution, not just from "trading both sides"
 
 For each threshold in [3.0, 3.5, 4.0, 5.0, 6.0, 7.0] (positive z, bet YES):
     n signals, hit rate (YES wins), avg PnL, total PnL, % positive days, daily std.

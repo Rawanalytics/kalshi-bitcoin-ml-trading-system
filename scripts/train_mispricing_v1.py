@@ -16,10 +16,10 @@ flow signal and betting one side with HTS, we:
   6. Report: trades made, hit rate per side, avg PnL per side, total PnL,
      per-day stability across buffer thresholds.
 
-This is the type of strategy a friend of mine trades. v1 is a skeleton - no Ch4
-sample weights, no CUSUM, no purged k-fold yet. Goal of v1: see if the
-mispricing framing (model-vs-market gap as decision rule, both sides, every bar
-as candidate) shows any edge that the directional-flow framing missed.
+v1 is a skeleton - no Ch4 sample weights, no CUSUM, no purged k-fold yet. Goal
+of v1: see if the mispricing framing (model-vs-market gap as decision rule,
+both sides, every bar as candidate) shows any edge that the directional-flow
+framing missed.
 
 If v1 shows positive edge -> continue with TB execution (v2) + AFML rigor (v3).
 If v1 shows zero edge under HTS -> likely TB execution is the missing piece;

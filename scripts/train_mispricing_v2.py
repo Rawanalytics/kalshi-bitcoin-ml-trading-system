@@ -17,8 +17,6 @@ Targeted improvements over v1:
       SL barrier: our position has lost  `sl_cents`  -> exit
       Time barrier: we've held for `time_cap_min` minutes -> exit at last trade
       Contract close: held to settlement; payoff per binary rules
-  This matches how my friend trades it: not always held to expiration,
-  sometimes sold earlier.
 
 Output (per buffer x TB-config combination):
     n trades, NO/YES split, hit rates, avg PnL, total PnL, % positive days,
