@@ -1,0 +1,45 @@
+# Anything that doesn't need to be in the Docker image - keeps image size
+# small and build context transfer fast.
+
+# Virtual env (rebuilt inside container)
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Test + dev artifacts
+.pytest_cache/
+.coverage
+.ruff_cache/
+htmlcov/
+
+# Secrets - must be passed at runtime via --env-file or compose env_file
+.env
+.env.*
+*.pem
+*.key
+
+# Local sqlite (state should come from mounted volume, not baked in)
+data/paper_trade*.sqlite
+data/v12_strategy_shadow.sqlite
+
+# Heavy historical data (won't fit in image; should be mounted or fetched on demand)
+data/coinbase/
+data/binance/
+data/kalshi/candles/
+data/kalshi/trades/
+
+# Git + editor cruft
+.git/
+.gitignore
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Docs / notebooks (not needed at runtime)
+docs/
+notebooks/
+*.ipynb

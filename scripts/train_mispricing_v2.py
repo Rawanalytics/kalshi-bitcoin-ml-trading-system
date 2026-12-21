@@ -1,0 +1,719 @@
+"""Mispricing framework v2 - variable-horizon model + triple-barrier exit.
+
+Targeted improvements over v1:
+
+  v1 limitation: model trained on (features -> P(NO wins at 15-min boundary))
+  but the prediction horizon depends on where in the contract's life the bar
+  fires. A bar 1 minute before close sees a fundamentally different problem
+  than a bar 14 minutes before close, and v1 averaged across both.
+
+  v2 fix #1: add `minutes_to_settlement` as a feature so the model learns
+  time-conditional probabilities. A confident 2-min prediction looks
+  different from a noisy 14-min prediction; the model can express that.
+
+  v2 fix #2: triple-barrier exit instead of HTS. Walk forward through
+  Kalshi trades from entry until either:
+      TP barrier: our position has gained `tp_cents`  -> exit
+      SL barrier: our position has lost  `sl_cents`  -> exit
+      Time barrier: we've held for `time_cap_min` minutes -> exit at last trade
+      Contract close: held to settlement; payoff per binary rules
+
+Output (per buffer x TB-config combination):
+    n trades, NO/YES split, hit rates, avg PnL, total PnL, % positive days,
+    daily PnL std, mean holding minutes, distribution of exit reason.
+
+A (buffer, TB-config) cell with avg PnL > 0, more than 50% positive days and
+more than 100 trades would count as edge, and as stronger evidence than v1,
+because the model is now conditional on the time remaining.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+from rich.console import Console
+from rich.table import Table
+
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.frozen import FrozenEstimator
+
+import lightgbm as lgb
+
+from src.data.tick_store import TickStore
+from src.data.bars import dollar_bars
+from src.features.engineering import extract_features
+from src.features.regime import compute_regime_features, REGIME_FEATURE_COLS
+
+logging.basicConfig(level=logging.WARNING)
+console = Console()
+ET = ZoneInfo("America/New_York")
+
+
+# --- Kalshi plumbing (shared with prior scripts) --------------------------
+
+def market_close_for_signal(signal_ts: pd.Timestamp) -> pd.Timestamp:
+    minute = signal_ts.minute
+    next_offset = 15 - (minute % 15)
+    target = (signal_ts + pd.Timedelta(minutes=next_offset)).replace(second=0, microsecond=0)
+    return target.replace(minute=(target.minute // 15) * 15)
+
+
+def construct_ticker(close_ts_utc: pd.Timestamp) -> str:
+    et = close_ts_utc.to_pydatetime().astimezone(ET)
+    return (f"KXBTC15M-{et.strftime('%y')}{et.strftime('%b').upper()}"
+            f"{et.strftime('%d')}{et.strftime('%H%M')}-{et.strftime('%M')}")
+
+
+def load_kalshi_candles(base: Path) -> dict:
+    files = sorted(base.glob("*/*.parquet"))
+    df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    df["end_period_ts"] = pd.to_datetime(df["end_period_ts"], utc=True)
+    return {t: g.sort_values("end_period_ts").reset_index(drop=True)
+            for t, g in df.groupby("market_ticker")}
+
+
+def get_yes_won(market_candles: pd.DataFrame) -> bool | None:
+    if market_candles.empty:
+        return None
+    last = market_candles.iloc[-1]
+    last_yes = last.get("yes_close")
+    if pd.isna(last_yes):
+        last_yes = last.get("yes_bid_close") or last.get("yes_ask_close")
+    if pd.isna(last_yes):
+        return None
+    return bool(last_yes >= 50)
+
+
+def preload_market_trades(trades_base: Path) -> dict:
+    """Load all per-market trade parquets to memory, keyed by ticker."""
+    out = {}
+    files = sorted(trades_base.glob("*/*.parquet"))
+    skipped = 0
+    for f in files:
+        ticker = f.stem
+        try:
+            df = pd.read_parquet(f, columns=["ts", "yes_price"])
+        except Exception:
+            skipped += 1
+            continue
+        df["ts"] = pd.to_datetime(df["ts"], utc=True)
+        df = df.sort_values("ts").reset_index(drop=True)
+        out[ticker] = df
+    if skipped:
+        console.print(f"  [yellow]Skipped {skipped} unreadable trade parquet files[/]")
+    return out
+
+
+def lookup_entry_yes(market_trades: dict, ticker: str, signal_ts: pd.Timestamp) -> int | None:
+    df = market_trades.get(ticker)
+    if df is None or df.empty:
+        return None
+    pos = int(df["ts"].searchsorted(signal_ts, side="left"))
+    if pos >= len(df):
+        return None
+    return int(df["yes_price"].iloc[pos])
+
+
+# --- Triple-barrier exit (handles both YES and NO bets) -------------------
+
+@dataclass(frozen=True)
+class TBConfig:
+    tp_cents: float          # exit when our position has gained this much (per contract)
+    sl_cents: float          # exit when our position has lost this much
+    time_cap_min: float      # exit at this many minutes after entry (regardless)
+    fee_cents: float = 3.0   # per-trade fee in cents
+
+
+@dataclass(frozen=True)
+class TBOutcome:
+    exit_reason: str         # "tp" | "sl" | "time" | "settle"
+    pnl_net: float           # cents per contract after fees
+    holding_min: float
+
+
+def _bet_value(side: str, current_yes_price: float) -> float:
+    """Mark-to-market value (cents) of one contract held on `side` at current YES price.
+
+    NO contract: value = 100 - yes_price (settles to 100 if NO wins, 0 if YES wins)
+    YES contract: value = yes_price (settles to 100 if YES wins, 0 if NO wins)
+    """
+    return 100.0 - current_yes_price if side == "no" else current_yes_price
+
+
+def simulate_tb_exit(
+    market_trades_df: pd.DataFrame,
+    side: str,                       # "no" or "yes"
+    entry_ts: pd.Timestamp,
+    entry_yes_price: float,
+    contract_close_ts: pd.Timestamp,
+    yes_won_at_settlement: bool,
+    config: TBConfig,
+) -> TBOutcome:
+    """Walk forward through trades from entry; exit on TP/SL/time/settlement."""
+    entry_value = _bet_value(side, entry_yes_price)
+    time_cap_ts = entry_ts + pd.Timedelta(minutes=config.time_cap_min)
+    cutoff_ts = min(time_cap_ts, contract_close_ts)
+
+    # Trades strictly after entry, up to whichever cutoff comes first
+    subsequent = market_trades_df[
+        (market_trades_df["ts"] > entry_ts) & (market_trades_df["ts"] <= cutoff_ts)
+    ]
+
+    last_seen_yes = entry_yes_price
+    last_seen_ts = entry_ts
+    for ts, yes_price in zip(subsequent["ts"].to_numpy(), subsequent["yes_price"].to_numpy()):
+        last_seen_yes = float(yes_price)
+        last_seen_ts = pd.Timestamp(ts).tz_localize("UTC") if pd.Timestamp(ts).tzinfo is None else pd.Timestamp(ts)
+        cur_value = _bet_value(side, last_seen_yes)
+        pnl = cur_value - entry_value  # gross per contract, no fees
+        if pnl >= config.tp_cents:
+            holding = (last_seen_ts - entry_ts).total_seconds() / 60.0
+            return TBOutcome(
+                exit_reason="tp",
+                pnl_net=pnl - 2 * config.fee_cents,  # entry + exit fee
+                holding_min=holding,
+            )
+        if pnl <= -config.sl_cents:
+            holding = (last_seen_ts - entry_ts).total_seconds() / 60.0
+            return TBOutcome(
+                exit_reason="sl",
+                pnl_net=pnl - 2 * config.fee_cents,
+                holding_min=holding,
+            )
+
+    # If we got here, neither TP nor SL hit before our cutoff. Two cases:
+    #   (a) cutoff_ts == time_cap_ts (time barrier hit before settlement)
+    #       -> exit at last seen price. Pay 2 fees (entry + exit).
+    #   (b) cutoff_ts == contract_close_ts (held to settlement)
+    #       -> contract pays $1 to winning side, $0 to loser. Pay 1 fee (entry only).
+    if time_cap_ts < contract_close_ts:
+        # Time barrier: exit at last seen mark
+        cur_value = _bet_value(side, last_seen_yes)
+        pnl = cur_value - entry_value
+        holding = (cutoff_ts - entry_ts).total_seconds() / 60.0
+        return TBOutcome(
+            exit_reason="time",
+            pnl_net=pnl - 2 * config.fee_cents,
+            holding_min=holding,
+        )
+
+    # Settlement: payoff is full $1 to winning side
+    if side == "no":
+        settle_value = 0.0 if yes_won_at_settlement else 100.0
+    else:  # side == "yes"
+        settle_value = 100.0 if yes_won_at_settlement else 0.0
+    pnl = settle_value - entry_value
+    holding = (contract_close_ts - entry_ts).total_seconds() / 60.0
+    return TBOutcome(
+        exit_reason="settle",
+        pnl_net=pnl - config.fee_cents,
+        holding_min=holding,
+    )
+
+
+# --- Dataset assembly ------------------------------------------------------
+
+def parse_close_ts_from_ticker(ticker: str) -> pd.Timestamp | None:
+    """Reverse of construct_ticker - extract UTC close_ts from a KXBTC15M ticker.
+
+    Format: KXBTC15M-{YY}{MMM}{DD}{HHMM_ET}-{MM_ET}, e.g. KXBTC15M-26MAY011945-45
+    The {HHMM_ET} part is in America/New_York time; we convert back to UTC.
+
+    Returns ns-precision Timestamp. Python datetime objects are us precision
+    natively; if we leave that as us, downstream `.asi8` calls give us-since-
+    epoch instead of ns-since-epoch, causing a 1000x scale mismatch in time
+    arithmetic against the ns-precision Coinbase tick timestamps. Bug found
+    via debug_precompute.py.
+    """
+    try:
+        body = ticker.split("-")[1]   # 26MAY011945
+        yy = "20" + body[:2]
+        mmm = body[2:5]
+        dd = body[5:7]
+        hh = body[7:9]
+        mm = body[9:11]
+        # Construct an ET-naive datetime, then localize to ET, then convert to UTC.
+        from datetime import datetime
+        et_dt = datetime.strptime(f"{yy}{mmm}{dd}{hh}{mm}", "%Y%b%d%H%M")
+        et_aware = et_dt.replace(tzinfo=ET)
+        ts = pd.Timestamp(et_aware).tz_convert("UTC")
+        # Force ns precision so downstream asi8 returns nanoseconds, matching
+        # the precision of Coinbase tick timestamps and Kalshi trade timestamps.
+        if hasattr(ts, "as_unit"):
+            ts = ts.as_unit("ns")
+        return ts
+    except Exception:
+        return None
+
+
+def build_dataset(hours: int, max_trades_per_contract: int) -> tuple[pd.DataFrame, dict]:
+    """v2: iterate over each KALSHI TRADE within a contract's life (not BTC bars).
+
+    For every trade in every contract:
+      - features come from the most recent BTC dollar bar at or before the trade ts
+      - minutes_to_settlement = (contract_close - trade_ts) in minutes
+      - entry_yes = the trade's own yes_price (the market price at that moment)
+      - market_implied_P_no = (100 - entry_yes) / 100
+      - label = int(not yes_won)
+
+    This gives us much higher monitoring resolution than v1's "every BTC bar"
+    (Kalshi markets have many trades per minute), capturing fleeting mispricings
+    that the bar-frequency monitoring would miss.
+
+    `max_trades_per_contract` caps how many monitoring rows each contract
+    contributes - purely a memory/speed control. Setting it high (10000+) uses
+    every trade; lower values uniformly subsample.
+    """
+    console.print(f"[bold]Loading data + features over {hours}h...[/]")
+    end = pd.Timestamp.now(tz="UTC")
+    start = end - pd.Timedelta(hours=hours)
+    store = TickStore(Path("data"), exchange="coinbase", product="BTC-USD")
+    ticks = store.read_range(start, end).sort_values("ts").reset_index(drop=True)
+    console.print(f"  {len(ticks):,} ticks")
+
+    bars = dollar_bars(ticks, 50_000)
+    bars_sorted = bars.sort_values("close_ts").reset_index(drop=True)
+    bar_close_ts = pd.to_datetime(bars_sorted["close_ts"], utc=True)
+    # Use DatetimeIndex.asi8 to get int64 ns since epoch (works for tz-aware,
+    # avoids the deprecated Series.view() that pandas removed)
+    bar_close_ns = pd.DatetimeIndex(bar_close_ts).asi8
+    console.print(f"  {len(bars_sorted):,} dollar bars")
+
+    regime_df = compute_regime_features(bars_sorted)
+    console.print(f"  regime features computed")
+
+    candles_by_market = load_kalshi_candles(Path("data/kalshi/candles"))
+    console.print(f"  {len(candles_by_market):,} markets in candles")
+
+    console.print(f"  pre-loading per-market trade data...")
+    market_trades = preload_market_trades(Path("data/kalshi/trades"))
+    console.print(f"  {len(market_trades):,} markets with trade data")
+
+    console.print(f"  walking trades per contract + assembling rows...")
+    rows = []
+    skipped = {"no_outcome": 0, "no_trades": 0, "no_close_ts": 0, "no_features": 0}
+
+    for ticker, mc in candles_by_market.items():
+        yes_won = get_yes_won(mc)
+        if yes_won is None:
+            skipped["no_outcome"] += 1
+            continue
+        td = market_trades.get(ticker)
+        if td is None or td.empty:
+            skipped["no_trades"] += 1
+            continue
+        contract_close_ts = parse_close_ts_from_ticker(ticker)
+        if contract_close_ts is None:
+            skipped["no_close_ts"] += 1
+            continue
+        contract_open_ts = contract_close_ts - pd.Timedelta(minutes=15)
+
+        # Trades within this contract's open life (cut off the last 30s - too late
+        # to enter a meaningful trade then).
+        in_life_mask = (
+            (td["ts"] >= contract_open_ts)
+            & (td["ts"] <= contract_close_ts - pd.Timedelta(seconds=30))
+        )
+        in_life = td.loc[in_life_mask].reset_index(drop=True)
+        if in_life.empty:
+            continue
+
+        # Optional uniform downsample if a contract has too many trades
+        if len(in_life) > max_trades_per_contract:
+            step = max(1, len(in_life) // max_trades_per_contract)
+            in_life = in_life.iloc[::step].reset_index(drop=True)
+
+        # Vectorized lookup: find most recent bar idx for every trade ts at once
+        trade_ns = pd.DatetimeIndex(pd.to_datetime(in_life["ts"], utc=True)).asi8
+        bar_idx = np.searchsorted(bar_close_ns, trade_ns, side="right") - 1
+
+        for k in range(len(in_life)):
+            i = int(bar_idx[k])
+            if i < 60 or i >= len(bars_sorted):
+                continue
+            trade_ts = pd.Timestamp(in_life["ts"].iloc[k])
+            if trade_ts.tzinfo is None:
+                trade_ts = trade_ts.tz_localize("UTC")
+            entry_yes = int(in_life["yes_price"].iloc[k])
+
+            feat = extract_features(bars_sorted, i, primary_signal=1)
+            if feat is None:
+                skipped["no_features"] += 1
+                continue
+            regime_feat = regime_df.iloc[i].to_dict()
+
+            minutes_to_settlement = float(
+                (contract_close_ts - trade_ts).total_seconds() / 60.0
+            )
+
+            rows.append({
+                "ret_1": feat.ret_1, "ret_3": feat.ret_3, "ret_5": feat.ret_5, "ret_10": feat.ret_10,
+                "vol_10": feat.vol_10, "vol_30": feat.vol_30,
+                "z_10": feat.z_10, "z_30": feat.z_30, "z_60": feat.z_60,
+                "volume_ratio_10": feat.volume_ratio_10,
+                "hour_sin": feat.hour_sin, "hour_cos": feat.hour_cos,
+                **{c: regime_feat[c] for c in REGIME_FEATURE_COLS},
+                "minutes_to_settlement": minutes_to_settlement,
+                "signal_ts": trade_ts,
+                "market_ticker": ticker,
+                "market_close_ts": contract_close_ts,
+                "entry_yes": entry_yes,
+                "market_implied_P_no": (100.0 - entry_yes) / 100.0,
+                "yes_won": yes_won,
+                "label_no_wins": int(not yes_won),
+            })
+
+    console.print(
+        f"  built {len(rows):,} rows  (skipped contracts: {skipped['no_outcome']:,} no-outcome, "
+        f"{skipped['no_trades']:,} no-trades, {skipped['no_close_ts']:,} bad-ticker, "
+        f"{skipped['no_features']:,} no-features)"
+    )
+    return pd.DataFrame(rows), market_trades
+
+
+# --- Train + evaluate ------------------------------------------------------
+
+FEATURE_COLS = (
+    [
+        "ret_1", "ret_3", "ret_5", "ret_10",
+        "vol_10", "vol_30",
+        "z_10", "z_30", "z_60",
+        "volume_ratio_10",
+        "hour_sin", "hour_cos",
+    ]
+    + REGIME_FEATURE_COLS
+    + ["minutes_to_settlement"]   # the new v2 feature
+)
+
+
+def expected_calibration_error(probs: np.ndarray, labels: np.ndarray, n_bins: int = 10) -> float:
+    bins = np.linspace(0, 1, n_bins + 1)
+    ece = 0.0
+    n = len(probs)
+    for i in range(n_bins):
+        mask = (probs >= bins[i]) & (probs < bins[i+1])
+        if mask.sum() == 0:
+            continue
+        bin_p = probs[mask].mean()
+        bin_y = labels[mask].mean()
+        ece += (mask.sum() / n) * abs(bin_p - bin_y)
+    return float(ece)
+
+
+def precompute_tb_outcomes(
+    val_df: pd.DataFrame,
+    market_trades: dict,
+    tb_configs: list,
+) -> dict:
+    """Pre-compute TB outcomes for every val row x every (side, tb_config).
+
+    Done ONCE before the buffer sweep - all 18 buffer x TB-config cells then become
+    cheap filters over these precomputed outcomes. Per-trade TB simulation uses
+    numpy searchsorted + cumulative arrays instead of iterrows (50-100x faster).
+
+    Returns dict: (side, tb_idx) -> (pnl_net[N], exit_reason[N], holding_min[N])
+    where N = len(val_df) and entries with no valid simulation are NaN.
+    """
+    def to_ns(series_or_index):
+        """Robust conversion of tz-aware datetime -> int64 ns since UTC epoch.
+        Works regardless of underlying precision (ns/us/ms)."""
+        idx = pd.DatetimeIndex(pd.to_datetime(series_or_index, utc=True))
+        if hasattr(idx, "as_unit") and idx.unit != "ns":
+            idx = idx.as_unit("ns")
+        return idx.asi8
+
+    n = len(val_df)
+    market_tickers = val_df["market_ticker"].to_numpy()
+    signal_ts_ns = to_ns(val_df["signal_ts"])
+    entry_yes = val_df["entry_yes"].to_numpy(dtype=float)
+    market_close_ns = to_ns(val_df["market_close_ts"])
+    yes_won = val_df["yes_won"].to_numpy()
+
+    # Pre-extract per-market trade data into numpy arrays for fast access
+    market_arrays = {}
+    for ticker, df in market_trades.items():
+        if df is None or df.empty:
+            continue
+        ts_ns = to_ns(df["ts"])
+        yp = df["yes_price"].to_numpy(dtype=float)
+        market_arrays[ticker] = (ts_ns, yp)
+
+    NS_PER_MIN = 60_000_000_000
+    out = {}
+
+    for tb_idx, (cfg_name, cfg) in enumerate(tb_configs):
+        time_cap_ns = int(cfg.time_cap_min * NS_PER_MIN)
+        for side in ["no", "yes"]:
+            pnl_arr = np.full(n, np.nan)
+            reason_arr = np.full(n, "", dtype=object)
+            hold_arr = np.full(n, np.nan)
+
+            for i in range(n):
+                ticker = market_tickers[i]
+                arrs = market_arrays.get(ticker)
+                if arrs is None:
+                    continue
+                ts_ns, yp = arrs
+
+                entry_ns = signal_ts_ns[i]
+                close_ns = market_close_ns[i]
+                cap_ns = entry_ns + time_cap_ns
+                cutoff_ns = min(cap_ns, close_ns)
+
+                ey = entry_yes[i]
+                entry_value = (100.0 - ey) if side == "no" else ey
+
+                # Subsequent trades within cutoff: ts > entry_ns and ts <= cutoff_ns
+                start_idx = np.searchsorted(ts_ns, entry_ns, side="right")
+                end_idx = np.searchsorted(ts_ns, cutoff_ns, side="right")
+
+                exit_reason = None
+                exit_pnl = 0.0
+                exit_holding_ns = 0
+
+                if end_idx > start_idx:
+                    sub_ts = ts_ns[start_idx:end_idx]
+                    sub_yp = yp[start_idx:end_idx]
+                    if side == "no":
+                        cur_value = 100.0 - sub_yp
+                    else:
+                        cur_value = sub_yp
+                    cur_pnl = cur_value - entry_value
+
+                    tp_hits = np.where(cur_pnl >= cfg.tp_cents)[0]
+                    sl_hits = np.where(cur_pnl <= -cfg.sl_cents)[0]
+                    first_tp = tp_hits[0] if tp_hits.size else len(cur_pnl)
+                    first_sl = sl_hits[0] if sl_hits.size else len(cur_pnl)
+                    first_hit = min(first_tp, first_sl)
+                    if first_hit < len(cur_pnl):
+                        if first_tp <= first_sl:
+                            exit_reason = "tp"
+                        else:
+                            exit_reason = "sl"
+                        exit_pnl = cur_pnl[first_hit] - 2 * cfg.fee_cents
+                        exit_holding_ns = int(sub_ts[first_hit] - entry_ns)
+
+                if exit_reason is None:
+                    # Reached cutoff without TP/SL
+                    if cap_ns < close_ns:
+                        # Time barrier - exit at last seen mark (or entry if no trades happened)
+                        if end_idx > start_idx:
+                            last_yp = yp[end_idx - 1]
+                            last_value = (100.0 - last_yp) if side == "no" else last_yp
+                            exit_pnl = (last_value - entry_value) - 2 * cfg.fee_cents
+                        else:
+                            exit_pnl = -2 * cfg.fee_cents  # no movement, just paid fees
+                        exit_reason = "time"
+                        exit_holding_ns = int(cutoff_ns - entry_ns)
+                    else:
+                        # Settlement
+                        if side == "no":
+                            settle_value = 0.0 if yes_won[i] else 100.0
+                        else:
+                            settle_value = 100.0 if yes_won[i] else 0.0
+                        exit_pnl = (settle_value - entry_value) - cfg.fee_cents
+                        exit_reason = "settle"
+                        exit_holding_ns = int(close_ns - entry_ns)
+
+                pnl_arr[i] = exit_pnl
+                reason_arr[i] = exit_reason
+                hold_arr[i] = exit_holding_ns / NS_PER_MIN
+
+            out[(side, tb_idx)] = (pnl_arr, reason_arr, hold_arr)
+    return out
+
+
+def evaluate_strategy_fast(
+    val_df: pd.DataFrame,
+    precomputed: dict,
+    signal_dates: np.ndarray,
+    buffer: float,
+    tb_idx: int,
+) -> dict:
+    """Cheap filter over precomputed TB outcomes for one (buffer, tb_idx) cell."""
+    gap = (val_df["predicted_P_no"] - val_df["market_implied_P_no"]).to_numpy()
+    no_pnl, no_reason, no_hold = precomputed[("no", tb_idx)]
+    yes_pnl, yes_reason, yes_hold = precomputed[("yes", tb_idx)]
+
+    no_mask = (gap > buffer) & ~np.isnan(no_pnl)
+    yes_mask = (gap < -buffer) & ~np.isnan(yes_pnl)
+
+    all_pnl = np.concatenate([no_pnl[no_mask], yes_pnl[yes_mask]])
+    all_reason = np.concatenate([no_reason[no_mask], yes_reason[yes_mask]])
+    all_hold = np.concatenate([no_hold[no_mask], yes_hold[yes_mask]])
+    all_dates = np.concatenate([signal_dates[no_mask], signal_dates[yes_mask]])
+
+    n = len(all_pnl)
+    n_no = int(no_mask.sum())
+    n_yes = int(yes_mask.sum())
+
+    if n == 0:
+        return {
+            "buffer": buffer, "n_trades": 0, "n_no": 0, "n_yes": 0,
+            "avg_pnl": float("nan"), "total_pnl": 0.0,
+            "pct_pos_days": 0.0, "n_days": 0, "std_daily": 0.0,
+            "mean_holding_min": float("nan"),
+            "tp_pct": 0, "sl_pct": 0, "time_pct": 0, "settle_pct": 0,
+        }
+
+    daily = pd.Series(all_pnl).groupby(all_dates).sum()
+    n_days = len(daily)
+    pct_pos_days = float((daily > 0).mean()) if n_days else 0.0
+    std_daily = float(daily.std()) if n_days > 1 else 0.0
+
+    er = pd.Series(all_reason).value_counts(normalize=True)
+    return {
+        "buffer": buffer, "n_trades": n, "n_no": n_no, "n_yes": n_yes,
+        "avg_pnl": float(np.mean(all_pnl)),
+        "total_pnl": float(np.sum(all_pnl)),
+        "pct_pos_days": pct_pos_days,
+        "n_days": n_days,
+        "std_daily": std_daily,
+        "mean_holding_min": float(np.mean(all_hold)),
+        "tp_pct": float(er.get("tp", 0.0) * 100),
+        "sl_pct": float(er.get("sl", 0.0) * 100),
+        "time_pct": float(er.get("time", 0.0) * 100),
+        "settle_pct": float(er.get("settle", 0.0) * 100),
+    }
+
+
+def main(hours: int, max_trades_per_contract: int) -> None:
+    df, market_trades = build_dataset(hours, max_trades_per_contract)
+    if len(df) < 500:
+        console.print(f"[red]Only {len(df)} rows assembled - not enough for training.[/]")
+        return
+
+    df = df.sort_values("signal_ts").reset_index(drop=True)
+    n = len(df)
+    n_train = int(n * 0.6)
+    n_cal = int(n * 0.2)
+    train_df = df.iloc[:n_train]
+    cal_df = df.iloc[n_train:n_train + n_cal]
+    val_df = df.iloc[n_train + n_cal:].reset_index(drop=True)
+
+    console.print(f"\n[bold]Splits:[/]")
+    console.print(f"  train: {len(train_df):,}  ({train_df['label_no_wins'].mean():.3f} NO-wins rate)")
+    console.print(f"  cal:   {len(cal_df):,}  ({cal_df['label_no_wins'].mean():.3f} NO-wins rate)")
+    console.print(f"  val:   {len(val_df):,}  ({val_df['label_no_wins'].mean():.3f} NO-wins rate)")
+
+    X_train = train_df[FEATURE_COLS].to_numpy(dtype=float)
+    y_train = train_df["label_no_wins"].to_numpy()
+    X_cal = cal_df[FEATURE_COLS].to_numpy(dtype=float)
+    y_cal = cal_df["label_no_wins"].to_numpy()
+    X_val = val_df[FEATURE_COLS].to_numpy(dtype=float)
+    y_val = val_df["label_no_wins"].to_numpy()
+
+    console.print(f"\n[bold]Training LightGBM (P(NO wins) | features + minutes_to_settlement)...[/]")
+    model = lgb.LGBMClassifier(
+        n_estimators=300, max_depth=4, learning_rate=0.05,
+        num_leaves=15, min_child_samples=30, verbose=-1,
+    )
+    model.fit(X_train, y_train)
+
+    frozen = FrozenEstimator(model)
+    iso = CalibratedClassifierCV(frozen, method="isotonic", cv=2).fit(X_cal, y_cal)
+    val_df["predicted_P_no"] = iso.predict_proba(X_val)[:, 1]
+
+    raw_p = model.predict_proba(X_val)[:, 1]
+    ece_raw = expected_calibration_error(raw_p, y_val)
+    ece_iso = expected_calibration_error(val_df["predicted_P_no"].to_numpy(), y_val)
+    console.print(f"\n[bold]Calibration ECE on val:[/]")
+    console.print(f"  raw:      {ece_raw:.4f}")
+    console.print(f"  isotonic: {ece_iso:.4f}")
+
+    gap = val_df["predicted_P_no"] - val_df["market_implied_P_no"]
+    console.print(f"\n[bold]Gap (model_P_no - market_implied_P_no) on val:[/]")
+    console.print(
+        f"  mean: {gap.mean():+.4f}, std: {gap.std():.4f}, "
+        f"P5: {gap.quantile(0.05):+.4f}, P95: {gap.quantile(0.95):+.4f}"
+    )
+
+    # Strategy evaluation: sweep over buffer x TB config
+    console.print(f"\n[bold]Strategy sweep (buffer x TB config):[/]")
+    buffers = [0.02, 0.05, 0.10]
+    tb_configs = [
+        ("tight,2min",   TBConfig(tp_cents=2.0, sl_cents=2.0, time_cap_min=2.0)),
+        ("tight,5min",   TBConfig(tp_cents=2.0, sl_cents=2.0, time_cap_min=5.0)),
+        ("medium,5min",  TBConfig(tp_cents=4.0, sl_cents=4.0, time_cap_min=5.0)),
+        ("medium,10min", TBConfig(tp_cents=4.0, sl_cents=4.0, time_cap_min=10.0)),
+        ("wide,10min",   TBConfig(tp_cents=8.0, sl_cents=8.0, time_cap_min=10.0)),
+        ("HTS-ish",      TBConfig(tp_cents=99.0, sl_cents=99.0, time_cap_min=15.0)),
+    ]
+
+    console.print(f"  pre-computing TB outcomes (one pass over all val rows x {len(tb_configs)} TB configs x 2 sides)...")
+    precomputed = precompute_tb_outcomes(val_df, market_trades, tb_configs)
+    console.print(f"  done")
+
+    # Pre-extract date array once for daily groupby
+    signal_dates = pd.to_datetime(val_df["signal_ts"], utc=True).dt.date.to_numpy()
+
+    t = Table()
+    for col in [
+        "buffer", "TB cfg", "n", "NO/YES",
+        "avg c", "tot c", "% pos days", "n days",
+        "hold min", "tp%", "sl%", "time%", "settle%",
+    ]:
+        t.add_column(col)
+
+    for buf in buffers:
+        for tb_idx, (cfg_name, cfg) in enumerate(tb_configs):
+            r = evaluate_strategy_fast(val_df, precomputed, signal_dates, buf, tb_idx)
+            t.add_row(
+                f"{buf:.2f}",
+                cfg_name,
+                f"{r['n_trades']}",
+                f"{r['n_no']}/{r['n_yes']}",
+                f"{r['avg_pnl']:+.2f}" if not np.isnan(r['avg_pnl']) else "-",
+                f"{r['total_pnl']:+,.0f}",
+                f"{100*r['pct_pos_days']:.0f}%",
+                f"{r['n_days']}",
+                f"{r['mean_holding_min']:.1f}" if not np.isnan(r['mean_holding_min']) else "-",
+                f"{r['tp_pct']:.0f}",
+                f"{r['sl_pct']:.0f}",
+                f"{r['time_pct']:.0f}",
+                f"{r['settle_pct']:.0f}",
+            )
+    console.print(t)
+
+    # Feature importance
+    console.print(f"\n[bold]Feature importance (top 12):[/]")
+    fi = model.feature_importances_
+    fi_norm = fi / fi.sum() if fi.sum() > 0 else fi
+    fi_t = Table()
+    fi_t.add_column("feature")
+    fi_t.add_column("importance")
+    items = sorted(zip(FEATURE_COLS, fi_norm), key=lambda x: -x[1])[:12]
+    for f, v in items:
+        if f == "minutes_to_settlement":
+            tag = "(*)"
+        elif f in REGIME_FEATURE_COLS:
+            tag = "(R)"
+        else:
+            tag = "   "
+        fi_t.add_row(f"{tag} {f}", f"{v:.3f}")
+    console.print(fi_t)
+
+    console.print(
+        f"\n[dim]Any (buffer, TB-cfg) cell with avg PnL > 0c AND >50% positive days "
+        f"AND >100 trades is real edge. Watch the (*) marker - if minutes_to_settlement "
+        f"shows up in top features, the v1 design flaw was real and the model now uses "
+        f"time-conditional probabilities.[/]"
+    )
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hours", type=int, default=720)
+    ap.add_argument(
+        "--max-trades-per-contract", type=int, default=10000,
+        help="Cap monitoring rows per contract (10000+ = use every trade; "
+             "lower values uniformly subsample). Memory/speed control.",
+    )
+    args = ap.parse_args()
+    main(hours=args.hours, max_trades_per_contract=args.max_trades_per_contract)
